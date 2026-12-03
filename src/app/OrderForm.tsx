@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo, useEffect } from 'react'
+import { useState, useMemo, useEffect, useRef } from 'react'
 import { Card, CardContent, CardHeader, CardTitle, CardFooter } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -22,6 +22,7 @@ import {
   MenuClosedReason,
   PRE_CUTOFF_WARNING_SECONDS,
   TopOrderCombo,
+  buildLateOrderRequestWaUrl,
   clearUserSessionStorage,
   fetchLiveSaldoAndValidate,
   fetchProfileOrderSuggestions,
@@ -37,10 +38,12 @@ import {
   isMenuClosed,
   KantinProfile,
   OrderItemPayload,
+  showLateRejectionAlert,
   submitOrderBatch,
 } from '@/lib/orderClient'
 import { getJakartaWelcomeGreeting, DailyGreetingData } from '@/lib/greetings'
 import ClosedMenuDialog, { ClosedMenuDialogTarget } from '@/components/ClosedMenuDialog'
+import LateRequestDialog, { LateRequestPreviewItem } from '@/components/LateRequestDialog'
 
 export default function OrderForm({
   profiles,
@@ -61,6 +64,18 @@ export default function OrderForm({
   const [lateFeatureEnabled, setLateFeatureEnabled] = useState(initialLateFeatureEnabled)
   const [nowMs, setNowMs] = useState<number>(0)
   const [closedDialogTarget, setClosedDialogTarget] = useState<ClosedMenuDialogTarget | null>(null)
+  const [pendingLateSubmission, setPendingLateSubmission] = useState<{
+    payloads: OrderItemPayload[]
+    previewItems: LateRequestPreviewItem[]
+    totalPrice: number
+    userSaldo: number
+    clearCartOnSuccess: boolean
+  } | null>(null)
+  const notifiedRejectionIdsRef = useRef<Set<string>>(new Set())
+  const showAlertRef = useRef(showAlert)
+  useEffect(() => {
+    showAlertRef.current = showAlert
+  }, [showAlert])
   
   // Auth State
   const [activeProfile, setActiveProfile] = useState<KantinProfile | null>(null)
@@ -137,29 +152,79 @@ export default function OrderForm({
       )
       .subscribe()
 
-    // Sinkronkan centang / unceklis Admin pada pesanan user secara live
+    // Sinkronkan centang / unceklis Admin, izin, & penolakan pada pesanan user secara live
+    const rejectedBuffer: { id: string; menu_id?: string | null; addon_id?: string | null; harga: number; harga_addon?: number | null }[] = []
+    let rejectFlushTimer: ReturnType<typeof setTimeout> | null = null
+
+    const flushRejectedBuffer = () => {
+      if (rejectedBuffer.length === 0) return
+      const batch = [...rejectedBuffer]
+      rejectedBuffer.length = 0
+      const names = batch.map(r => {
+        const m = menus.find(x => x.id === r.menu_id)
+        const a = addons.find(x => x.id === r.addon_id)
+        return m?.nama || a?.nama || 'Pesanan'
+      })
+      const refundTotal = batch.reduce((sum, r) => sum + Number(r.harga || 0) + Number(r.harga_addon || 0), 0)
+      showLateRejectionAlert(showAlertRef.current, names, refundTotal)
+      setOrders(prev =>
+        prev.map(o => (batch.some(b => b.id === o.id) ? { ...o, is_rejection_seen: true } : o))
+      )
+      supabase.rpc('mark_late_rejections_seen', { p_profile_id: pid }).then(() => {})
+    }
+
     const ordersChannel = supabase
       .channel(`user_orders_sync_${pid}`)
       .on(
         'postgres_changes',
         { event: 'UPDATE', schema: 'public', table: 'kantin_orders', filter: `profile_id=eq.${pid}` },
         (payload) => {
-          const updated = payload.new as { id?: string; status?: string; is_recap_checked?: boolean; admin_note?: string; harga?: number; harga_addon?: number } | null
-          if (updated?.id) {
-            setOrders(prev =>
-              prev.map(o =>
-                o.id === updated.id
-                  ? {
-                      ...o,
-                      status: updated.status ?? o.status,
-                      is_recap_checked: updated.is_recap_checked ?? o.is_recap_checked,
-                      admin_note: updated.admin_note ?? o.admin_note,
-                      harga: updated.harga ?? o.harga,
-                      harga_addon: updated.harga_addon ?? o.harga_addon,
-                    }
-                  : o
-              )
+          const updated = payload.new as {
+            id?: string
+            status?: string
+            is_recap_checked?: boolean
+            admin_note?: string
+            harga?: number
+            harga_addon?: number
+            is_late_order?: boolean
+            late_reason?: string | null
+            late_batch_id?: string | null
+            is_rejection_seen?: boolean
+            menu_id?: string | null
+            addon_id?: string | null
+          } | null
+          if (!updated?.id) return
+
+          setOrders(prev =>
+            prev.map(o =>
+              o.id === updated.id
+                ? {
+                    ...o,
+                    status: updated.status ?? o.status,
+                    is_recap_checked: updated.is_recap_checked ?? o.is_recap_checked,
+                    admin_note: updated.admin_note ?? o.admin_note,
+                    harga: updated.harga ?? o.harga,
+                    harga_addon: updated.harga_addon ?? o.harga_addon,
+                    is_late_order: updated.is_late_order ?? o.is_late_order,
+                    late_reason: updated.late_reason !== undefined ? updated.late_reason : o.late_reason,
+                    late_batch_id: updated.late_batch_id !== undefined ? updated.late_batch_id : o.late_batch_id,
+                    is_rejection_seen: updated.is_rejection_seen ?? o.is_rejection_seen,
+                  }
+                : o
             )
+          )
+
+          if (updated.status === 'ditolak' && !updated.is_rejection_seen && !notifiedRejectionIdsRef.current.has(updated.id)) {
+            notifiedRejectionIdsRef.current.add(updated.id)
+            rejectedBuffer.push({
+              id: updated.id,
+              menu_id: updated.menu_id,
+              addon_id: updated.addon_id,
+              harga: updated.harga || 0,
+              harga_addon: updated.harga_addon || 0,
+            })
+            if (rejectFlushTimer) clearTimeout(rejectFlushTimer)
+            rejectFlushTimer = setTimeout(flushRejectedBuffer, 250)
           }
         }
       )
@@ -190,11 +255,35 @@ export default function OrderForm({
       .subscribe()
 
     return () => {
+      if (rejectFlushTimer) clearTimeout(rejectFlushTimer)
       supabase.removeChannel(profileChannel)
       supabase.removeChannel(ordersChannel)
       supabase.removeChannel(settingsChannel)
     }
-  }, [activeProfile?.id])
+  }, [activeProfile?.id, menus, addons])
+
+  // Cek saat halaman dibuka apakah ada pengajuan telat yang ditolak saat browser sedang tertutup
+  useEffect(() => {
+    if (!activeProfile?.id) return
+    const pid = activeProfile.id
+    const unseenRejected = orders.filter(
+      o => o.profile_id === pid && o.status === 'ditolak' && !o.is_rejection_seen && !notifiedRejectionIdsRef.current.has(o.id)
+    )
+    if (unseenRejected.length === 0) return
+
+    unseenRejected.forEach(r => notifiedRejectionIdsRef.current.add(r.id))
+    const timer = setTimeout(() => {
+      const names = unseenRejected.map(r => r.kantin_menus?.nama || r.kantin_addons?.nama || 'Pesanan')
+      const refundTotal = unseenRejected.reduce((sum, r) => sum + Number(r.harga || 0) + Number(r.harga_addon || 0), 0)
+      showLateRejectionAlert(showAlertRef.current, names, refundTotal)
+      setOrders(prev =>
+        prev.map(o => (unseenRejected.some(u => u.id === o.id) ? { ...o, is_rejection_seen: true } : o))
+      )
+      supabase.rpc('mark_late_rejections_seen', { p_profile_id: pid }).then(() => {})
+    }, 150)
+
+    return () => clearTimeout(timer)
+  }, [activeProfile?.id, orders])
 
   // Warteg State
   const [selectedGroup, setSelectedGroup] = useState<string>('')
@@ -217,7 +306,8 @@ export default function OrderForm({
     nowMs > 0 && lateFeatureEnabled
       ? getLatePermitRemainingSeconds(activeProfile?.late_access_until, nowMs)
       : 0
-  const hasActiveLatePermit = latePermitRemainingSec > 0
+  const hasActiveLatePermit = latePermitRemainingSec > 0 && Boolean(activeProfile?.late_grace_locked)
+  const canRequestCutoffItems = lateFeatureEnabled || hasActiveLatePermit
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -235,7 +325,7 @@ export default function OrderForm({
         menus,
         addons,
         todayStr,
-        { ignoreCutoff: hasActiveLatePermit }
+        { ignoreCutoff: canRequestCutoffItems }
       )
       setLastMeal(last)
       setTopCombos(combos)
@@ -251,7 +341,7 @@ export default function OrderForm({
     }
 
     loadSuggestions()
-  }, [activeProfile?.id, menus, addons, todayStr, hasActiveLatePermit])
+  }, [activeProfile?.id, menus, addons, todayStr, canRequestCutoffItems])
 
   // Active addons & categories extraction
   const activeAddons = useMemo(() => addons.filter(a => a.is_active !== false), [addons])
@@ -284,13 +374,17 @@ export default function OrderForm({
         name,
         isClosed:
           groupMenus.length > 0 &&
-          groupMenus.every(m => isMenuClosed(m, currentJakartaTime, { hasLatePermit: hasActiveLatePermit })),
+          groupMenus.every(m => isMenuClosed(m, currentJakartaTime, { hasLatePermit: canRequestCutoffItems })),
+        isCutoffOnly:
+          groupMenus.length > 0 &&
+          groupMenus.some(m => m.is_active !== false) &&
+          groupMenus.every(m => isMenuClosed(m, currentJakartaTime, { hasLatePermit: false })),
       }))
       .sort((a, b) => {
         if (a.isClosed !== b.isClosed) return a.isClosed ? 1 : -1
         return a.name.localeCompare(b.name, 'id', { sensitivity: 'base' })
       })
-  }, [menus, jakartaClock.timeStr, hasActiveLatePermit])
+  }, [menus, jakartaClock.timeStr, canRequestCutoffItems])
 
   // Prioritize first OPEN group when user hasn't picked one manually
   const effectiveGroup = selectedGroup || (menuGroupsInfo.find(g => !g.isClosed) || menuGroupsInfo[0])?.name || ''
@@ -325,6 +419,7 @@ export default function OrderForm({
   ) => {
     if (isHabis) return // Cannot select sold out items
 
+    // Jika ditutup paksa oleh Admin (Tutup Grup), atau fitur telat sedang dimatikan Admin -> blokir & tampilkan kucing
     if (closedReason) {
       setClosedDialogTarget({ menuName: itemName, reason: closedReason, jamTutup })
       return
@@ -333,6 +428,77 @@ export default function OrderForm({
     setCheckedItems(prev => 
       prev.includes(itemId) ? prev.filter(id => id !== itemId) : [...prev, itemId]
     )
+  }
+
+  const finalizeOrderSubmission = async (
+    payloads: OrderItemPayload[],
+    clearCartOnSuccess: boolean,
+    lateReason?: string,
+    previewItems?: LateRequestPreviewItem[]
+  ) => {
+    const p_id = activeProfile?.id
+    if (!p_id) return
+
+    const totalOrderPrice = payloads.reduce((sum, item) => sum + item.p_harga + item.p_harga_addon, 0)
+    const { orderIds, newSaldo, orderStatus, usedRevision, lateAccessUntil, lateGraceLocked } =
+      await submitOrderBatch(p_id, payloads, false, lateReason)
+
+    let newOrders: any[] = []
+    if (orderIds.length > 0) {
+      const { data: fetchedOrders, error: fetchErr } = await supabase
+        .from('kantin_orders')
+        .select(`*, kantin_profiles(nama, saldo), kantin_menus(nama, kode_unik, jam_tutup), kantin_addons(nama)`)
+        .in('id', orderIds)
+
+      if (!fetchErr && fetchedOrders) {
+        newOrders = fetchedOrders
+      }
+    }
+
+    setActiveProfile((prev) =>
+      prev
+        ? {
+            ...prev,
+            saldo: newSaldo !== null ? newSaldo : prev.saldo,
+            late_access_until: lateAccessUntil !== undefined ? lateAccessUntil : prev.late_access_until,
+            late_grace_locked: lateGraceLocked !== undefined ? lateGraceLocked : prev.late_grace_locked,
+          }
+        : prev
+    )
+    setOrders(prev => [...newOrders, ...prev])
+    if (clearCartOnSuccess) {
+      setCheckedItems([])
+      setItemNotes({})
+    }
+    setPendingLateSubmission(null)
+    router.refresh()
+    window.dispatchEvent(new Event('kantin_user_updated'))
+
+    if (orderStatus === 'menunggu_izin' && lateReason && previewItems) {
+      const waUrl = buildLateOrderRequestWaUrl({
+        userName: activeProfile.nama,
+        items: previewItems,
+        reason: lateReason,
+        total: totalOrderPrice,
+      })
+      window.open(waUrl, '_blank', 'noopener,noreferrer')
+      showAlert({
+        title: 'Pengajuan Pesanan Telat Terkirim! 🙏',
+        message:
+          'Pesananmu sudah masuk ke antrian atas Rekapan Mas Yana (saldo sudah dipotong).\n\n' +
+          'Jika disetujui, pesanan langsung diproses + kamu dapat waktu revisi 5 menit. Jika ditolak, saldo kembali 100%.',
+        type: 'success',
+      })
+      return
+    }
+
+    showAlert({
+      title: 'Berhasil',
+      message: usedRevision
+        ? 'Pesanan revisi Anda berhasil dibuat! Sisa waktu revisi 5 menit tetap berjalan.'
+        : 'Pesanan Anda berhasil dibuat!',
+      type: 'success',
+    })
   }
 
   const handleOrder = async (e: React.FormEvent) => {
@@ -352,8 +518,14 @@ export default function OrderForm({
     }
 
     const { dateStr, timeStr: jakartaTimeStr } = getJakartaDateTime()
-    const permitValidNow =
-      lateFeatureEnabled && getLatePermitRemainingSeconds(activeProfile?.late_access_until) > 0
+    const revisionActiveNow =
+      lateFeatureEnabled &&
+      Boolean(activeProfile?.late_grace_locked) &&
+      getLatePermitRemainingSeconds(activeProfile?.late_access_until) > 0
+
+    let firstCutoffMenu: any = null
+    const previewItems: LateRequestPreviewItem[] = []
+    const payloads: OrderItemPayload[] = []
 
     for (const itemId of checkedItems) {
       const isMenu = menus.find(x => x.id === itemId)
@@ -362,12 +534,40 @@ export default function OrderForm({
           showAlert({ title: 'Menu Habis', message: `Menu ${isMenu.nama} sedang habis hari ini.`, type: 'warning' })
           return
         }
-        const closedReason = getMenuClosedReason(isMenu, jakartaTimeStr, { hasLatePermit: permitValidNow })
-        if (closedReason) {
-          setClosedDialogTarget({ menuName: isMenu.nama, reason: closedReason, jamTutup: isMenu.jam_tutup })
+        if (isMenu.is_active === false) {
+          setClosedDialogTarget({ menuName: isMenu.nama, reason: 'inactive', jamTutup: isMenu.jam_tutup })
           return
         }
+        const isPastCutoff = !!isMenu.jam_tutup && jakartaTimeStr >= isMenu.jam_tutup.substring(0, 5)
+        if (isPastCutoff && !revisionActiveNow && !lateFeatureEnabled) {
+          setClosedDialogTarget({ menuName: isMenu.nama, reason: 'cutoff', jamTutup: isMenu.jam_tutup })
+          return
+        }
+        if (isPastCutoff && !firstCutoffMenu) firstCutoffMenu = isMenu
+
+        const note = itemNotes[itemId] || ''
+        let txKet = isMenu.nama
+        if (note) txKet += ` (${note})`
+        payloads.push({
+          p_menu_id: isMenu.id,
+          p_addon_id: null,
+          p_deskripsi_pesanan: note,
+          p_deskripsi_addon: '',
+          p_harga: isMenu.harga,
+          p_harga_addon: 0,
+          p_tanggal: dateStr,
+          p_tx_ket: txKet,
+        })
+        previewItems.push({
+          nama: isMenu.nama,
+          note,
+          harga: isMenu.harga,
+          isLate: isPastCutoff,
+          jamTutup: isMenu.jam_tutup,
+        })
+        continue
       }
+
       const isAddon = addons.find(x => x.id === itemId)
       if (isAddon) {
         if (isAddon.is_habis) {
@@ -378,50 +578,36 @@ export default function OrderForm({
           setClosedDialogTarget({ menuName: isAddon.nama, reason: 'inactive' })
           return
         }
+        const note = itemNotes[itemId] || ''
+        let txKet = isAddon.nama
+        if (note) txKet += ` (${note})`
+        payloads.push({
+          p_menu_id: null,
+          p_addon_id: isAddon.id,
+          p_deskripsi_pesanan: '',
+          p_deskripsi_addon: note,
+          p_harga: 0,
+          p_harga_addon: isAddon.harga,
+          p_tanggal: dateStr,
+          p_tx_ket: txKet,
+        })
+        previewItems.push({
+          nama: isAddon.nama,
+          note,
+          harga: isAddon.harga,
+          isLate: false,
+        })
       }
+    }
+
+    if (payloads.length === 0) {
+      showAlert({ title: "Perhatian", message: "Tidak ada item valid untuk dipesan.", type: "warning" })
+      return
     }
 
     setIsSubmitting(true)
 
     try {
-      // --- PRE-BUILD all payloads first ---
-      const payloads: OrderItemPayload[] = []
-      for (const itemId of checkedItems) {
-        const isMenu = menus.find(x => x.id === itemId)
-        const isAddon = addons.find(x => x.id === itemId)
-        if (!isMenu && !isAddon) continue
-
-        const note = itemNotes[itemId] || ''
-        let m_id = null, a_id = null, price = 0, txKet = ''
-
-        if (isMenu) {
-          m_id = isMenu.id
-          price = isMenu.harga
-          txKet = isMenu.nama
-        } else if (isAddon) {
-          a_id = isAddon.id
-          price = isAddon.harga
-          txKet = isAddon.nama
-        }
-
-        if (note) txKet += ` (${note})`
-        payloads.push({
-          p_menu_id: m_id,
-          p_addon_id: a_id,
-          p_deskripsi_pesanan: isMenu ? note : '',
-          p_deskripsi_addon: isAddon ? note : '',
-          p_harga: isMenu ? price : 0,
-          p_harga_addon: isAddon ? price : 0,
-          p_tanggal: dateStr,
-          p_tx_ket: txKet
-        })
-      }
-
-      if (payloads.length === 0) {
-        showAlert({ title: "Perhatian", message: "Tidak ada item valid untuk dipesan.", type: "warning" })
-        return
-      }
-
       // Cek saldo live di DB: saldo akhir dikurang total pesanan tidak boleh minus (< 0)
       const totalOrderPrice = payloads.reduce((sum, item) => sum + item.p_harga + item.p_harga_addon, 0)
       const saldoCheck = await fetchLiveSaldoAndValidate(p_id, totalOrderPrice)
@@ -431,47 +617,19 @@ export default function OrderForm({
         return
       }
 
-      const wasGraceLocked = Boolean(activeProfile?.late_grace_locked)
-      const { orderIds, newSaldo, usedLatePermit, lateAccessUntil, lateGraceLocked } = await submitOrderBatch(p_id, payloads)
-
-      let newOrders: any[] = []
-      if (orderIds.length > 0) {
-        const { data: fetchedOrders, error: fetchErr } = await supabase
-          .from('kantin_orders')
-          .select(`*, kantin_profiles(nama, saldo), kantin_menus(nama, kode_unik, jam_tutup), kantin_addons(nama)`)
-          .in('id', orderIds)
-
-        if (!fetchErr && fetchedOrders) {
-          newOrders = fetchedOrders
-        }
+      // Jika ada menu lewat jam tutup & belum dalam masa revisi 5 menit -> masuk dialog Alasan + WA (seluruh keranjang campur!)
+      if (firstCutoffMenu && !revisionActiveNow) {
+        setPendingLateSubmission({
+          payloads,
+          previewItems,
+          totalPrice: totalOrderPrice,
+          userSaldo: saldoCheck.saldo,
+          clearCartOnSuccess: true,
+        })
+        return
       }
 
-      // All succeeded
-      setActiveProfile((prev) =>
-        prev
-          ? {
-              ...prev,
-              saldo: newSaldo !== null ? newSaldo : prev.saldo,
-              late_access_until: lateAccessUntil !== undefined ? lateAccessUntil : prev.late_access_until,
-              late_grace_locked: lateGraceLocked !== undefined ? lateGraceLocked : prev.late_grace_locked,
-            }
-          : prev
-      )
-      setOrders(prev => [...newOrders, ...prev])
-      setCheckedItems([])
-      setItemNotes({})
-      router.refresh()
-      showAlert({
-        title: "Berhasil",
-        message: usedLatePermit
-          ? wasGraceLocked
-            ? "Pesanan revisi Anda berhasil dibuat! Sisa waktu revisi 3 menit tetap berjalan."
-            : "Pesanan Anda berhasil dibuat!\n\nAnda punya waktu revisi 3 menit untuk menghapus & mengganti pesanan jika ada yang salah (selama belum dicentang Admin)."
-          : "Pesanan Anda berhasil dibuat!",
-        type: "success",
-      })
-      window.dispatchEvent(new Event('kantin_user_updated'))
-
+      await finalizeOrderSubmission(payloads, true)
     } catch (e: any) {
       await handleOrderError(e, { showAlert, showConfirm }, () => router.push('/topup'), 'Gagal memproses pesanan: ')
     } finally {
@@ -489,20 +647,22 @@ export default function OrderForm({
     const p_id = activeProfile?.id
     if (!p_id) return
 
-    // Tutup modal saran lebih dulu agar dialog konfirmasi / peringatan saldo tidak bertumpuk
     setShowSuggestions(false)
 
     const { dateStr, timeStr: jakartaTimeStr } = getJakartaDateTime()
-    const permitValidNow =
-      lateFeatureEnabled && getLatePermitRemainingSeconds(activeProfile?.late_access_until) > 0
+    const revisionActiveNow =
+      lateFeatureEnabled &&
+      Boolean(activeProfile?.late_grace_locked) &&
+      getLatePermitRemainingSeconds(activeProfile?.late_access_until) > 0
 
-    // Cek status tutup, jam tutup & item habis secara live dari master menus/addons
-    const availableEntries: { entry: ComboOrderEntry; liveMenu?: any; liveAddon?: any }[] = []
+    let hasCutoffItem = false
+    const availableEntries: { entry: ComboOrderEntry; liveMenu?: any; liveAddon?: any; isLate: boolean }[] = []
+
     for (const entry of entries) {
       if (entry.menu_id) {
         const liveMenu = menus.find(m => m.id === entry.menu_id)
-        if (!liveMenu) {
-          setClosedDialogTarget({ menuName: entry.nama, reason: 'inactive' })
+        if (!liveMenu || liveMenu.is_active === false) {
+          setClosedDialogTarget({ menuName: liveMenu?.nama || entry.nama, reason: 'inactive' })
           return
         }
         if (liveMenu.is_habis) {
@@ -513,12 +673,13 @@ export default function OrderForm({
           })
           return
         }
-        const closedReason = getMenuClosedReason(liveMenu, jakartaTimeStr, { hasLatePermit: permitValidNow })
-        if (closedReason) {
-          setClosedDialogTarget({ menuName: liveMenu.nama, reason: closedReason, jamTutup: liveMenu.jam_tutup })
+        const isPastCutoff = !!liveMenu.jam_tutup && jakartaTimeStr >= liveMenu.jam_tutup.substring(0, 5)
+        if (isPastCutoff && !revisionActiveNow && !lateFeatureEnabled) {
+          setClosedDialogTarget({ menuName: liveMenu.nama, reason: 'cutoff', jamTutup: liveMenu.jam_tutup })
           return
         }
-        availableEntries.push({ entry, liveMenu })
+        if (isPastCutoff) hasCutoffItem = true
+        availableEntries.push({ entry, liveMenu, isLate: isPastCutoff })
       } else if (entry.addon_id) {
         const liveAddon = addons.find(a => a.id === entry.addon_id)
         if (!liveAddon || liveAddon.is_active === false) {
@@ -533,12 +694,63 @@ export default function OrderForm({
           })
           return
         }
-        availableEntries.push({ entry, liveAddon })
+        availableEntries.push({ entry, liveAddon, isLate: false })
       }
     }
 
     if (availableEntries.length === 0) {
       showAlert({ title: 'Perhatian', message: 'Item pesanan tidak ditemukan di daftar menu aktif.', type: 'warning' })
+      return
+    }
+
+    const payloads: OrderItemPayload[] = availableEntries.map(({ entry, liveMenu, liveAddon }) => {
+      const isMenu = !!liveMenu
+      const note = isMenu ? entry.note : entry.addonNote
+      const price = (isMenu ? liveMenu.harga : liveAddon?.harga) || 0
+      let txKet = isMenu ? liveMenu.nama : liveAddon.nama
+      if (note) txKet += ` (${note})`
+
+      return {
+        p_menu_id: isMenu ? liveMenu.id : null,
+        p_addon_id: !isMenu ? liveAddon.id : null,
+        p_deskripsi_pesanan: isMenu ? note : '',
+        p_deskripsi_addon: !isMenu ? note : '',
+        p_harga: isMenu ? price : 0,
+        p_harga_addon: !isMenu ? price : 0,
+        p_tanggal: dateStr,
+        p_tx_ket: txKet,
+      }
+    })
+
+    const estimatedTotal = payloads.reduce((sum, item) => sum + item.p_harga + item.p_harga_addon, 0)
+
+    // Jika ada item lewat jam tutup dan tidak sedang revisi 5 menit -> langsung ke dialog Alasan + WA setelah cek saldo
+    if (hasCutoffItem && !revisionActiveNow) {
+      setIsSubmitting(true)
+      try {
+        const saldoCheck = await fetchLiveSaldoAndValidate(p_id, estimatedTotal)
+        if (!saldoCheck.ok) {
+          setActiveProfile((prev) => prev ? { ...prev, saldo: saldoCheck.saldo } : prev)
+          await handleFailedSaldoCheck(saldoCheck, { showAlert, showConfirm }, () => router.push('/topup'))
+          return
+        }
+        const previewItems: LateRequestPreviewItem[] = availableEntries.map(({ entry, liveMenu, liveAddon, isLate }) => ({
+          nama: liveMenu?.nama || liveAddon?.nama || entry.nama,
+          note: entry.note || entry.addonNote,
+          harga: (liveMenu ? liveMenu.harga : liveAddon?.harga) || 0,
+          isLate,
+          jamTutup: liveMenu?.jam_tutup,
+        }))
+        setPendingLateSubmission({
+          payloads,
+          previewItems,
+          totalPrice: estimatedTotal,
+          userSaldo: saldoCheck.saldo,
+          clearCartOnSuccess: false,
+        })
+      } finally {
+        setIsSubmitting(false)
+      }
       return
     }
 
@@ -549,11 +761,6 @@ export default function OrderForm({
       return `- ${name}${note ? ` (${note})` : ''} • Rp ${price.toLocaleString('id-ID')}`
     }).join('\n')
 
-    const estimatedTotal = availableEntries.reduce(
-      (sum, { liveMenu, liveAddon }) => sum + ((liveMenu ? liveMenu.harga : liveAddon?.harga) || 0),
-      0
-    )
-
     const proceed = await showConfirm({
       title: confirmTitle,
       message: `${confirmHeader}\n\n${itemLines}\n\nTotal: Rp ${estimatedTotal.toLocaleString('id-ID')}`,
@@ -563,80 +770,33 @@ export default function OrderForm({
     if (!proceed) return
 
     setIsSubmitting(true)
-
     try {
-      const payloads: OrderItemPayload[] = []
-      for (const { entry, liveMenu, liveAddon } of availableEntries) {
-        const isMenu = !!liveMenu
-        const note = isMenu ? entry.note : entry.addonNote
-        const price = (isMenu ? liveMenu.harga : liveAddon?.harga) || 0
-        let txKet = isMenu ? liveMenu.nama : liveAddon.nama
-        if (note) txKet += ` (${note})`
-
-        payloads.push({
-          p_menu_id: isMenu ? liveMenu.id : null,
-          p_addon_id: !isMenu ? liveAddon.id : null,
-          p_deskripsi_pesanan: isMenu ? note : '',
-          p_deskripsi_addon: !isMenu ? note : '',
-          p_harga: isMenu ? price : 0,
-          p_harga_addon: !isMenu ? price : 0,
-          p_tanggal: dateStr,
-          p_tx_ket: txKet,
-        })
-      }
-
-      if (payloads.length === 0) {
-        showAlert({ title: 'Perhatian', message: 'Tidak ada item valid untuk dipesan ulang.', type: 'warning' })
-        return
-      }
-
-      const totalOrderPrice = payloads.reduce((sum, item) => sum + item.p_harga + item.p_harga_addon, 0)
-      const saldoCheck = await fetchLiveSaldoAndValidate(p_id, totalOrderPrice)
+      const saldoCheck = await fetchLiveSaldoAndValidate(p_id, estimatedTotal)
       if (!saldoCheck.ok) {
         setActiveProfile((prev) => prev ? { ...prev, saldo: saldoCheck.saldo } : prev)
         await handleFailedSaldoCheck(saldoCheck, { showAlert, showConfirm }, () => router.push('/topup'))
         return
       }
-
-      const wasGraceLocked = Boolean(activeProfile?.late_grace_locked)
-      const { orderIds, newSaldo, usedLatePermit, lateAccessUntil, lateGraceLocked } = await submitOrderBatch(p_id, payloads)
-
-      let newOrders: any[] = []
-      if (orderIds.length > 0) {
-        const { data: fetchedOrders, error: fetchErr } = await supabase
-          .from('kantin_orders')
-          .select(`*, kantin_profiles(nama, saldo), kantin_menus(nama, kode_unik, jam_tutup), kantin_addons(nama)`)
-          .in('id', orderIds)
-
-        if (!fetchErr && fetchedOrders) {
-          newOrders = fetchedOrders
-        }
-      }
-
-      setActiveProfile((prev) =>
-        prev
-          ? {
-              ...prev,
-              saldo: newSaldo !== null ? newSaldo : prev.saldo,
-              late_access_until: lateAccessUntil !== undefined ? lateAccessUntil : prev.late_access_until,
-              late_grace_locked: lateGraceLocked !== undefined ? lateGraceLocked : prev.late_grace_locked,
-            }
-          : prev
-      )
-      setOrders(prev => [...newOrders, ...prev])
-      router.refresh()
-      showAlert({
-        title: 'Berhasil',
-        message: usedLatePermit
-          ? wasGraceLocked
-            ? 'Pesanan revisi Anda berhasil dibuat! Sisa waktu revisi 3 menit tetap berjalan.'
-            : 'Pesanan Anda berhasil dibuat!\n\nAnda punya waktu revisi 3 menit untuk menghapus & mengganti pesanan jika ada yang salah (selama belum dicentang Admin).'
-          : 'Pesanan Anda berhasil dibuat!',
-        type: 'success',
-      })
-      window.dispatchEvent(new Event('kantin_user_updated'))
+      await finalizeOrderSubmission(payloads, false)
     } catch (e: any) {
       await handleOrderError(e, { showAlert, showConfirm }, () => router.push('/topup'), 'Gagal memproses pesanan: ')
+    } finally {
+      setIsSubmitting(false)
+    }
+  }
+
+  const handleConfirmLateSubmission = async (reason: string) => {
+    if (!pendingLateSubmission || isSubmitting) return
+    setIsSubmitting(true)
+    try {
+      await finalizeOrderSubmission(
+        pendingLateSubmission.payloads,
+        pendingLateSubmission.clearCartOnSuccess,
+        reason,
+        pendingLateSubmission.previewItems
+      )
+    } catch (e: any) {
+      await handleOrderError(e, { showAlert, showConfirm }, () => router.push('/topup'), 'Gagal mengajukan pesanan telat: ')
     } finally {
       setIsSubmitting(false)
     }
@@ -663,7 +823,7 @@ export default function OrderForm({
     const order = orders.find(o => o.id === orderId)
     if (!order) return
 
-    if (order.status !== 'pending' || order.is_recap_checked) {
+    if (order.status !== 'menunggu_izin' && (order.status !== 'pending' || order.is_recap_checked)) {
       showAlert({
         title: "Sudah Dicentang Admin",
         message: "Pesanan ini sudah dicentang/diproses oleh Mas Yana sehingga tidak bisa dihapus (kecuali di-unceklis oleh Admin).",
@@ -672,19 +832,16 @@ export default function OrderForm({
       return
     }
     
-    // Cek jam tutup khusus untuk Menu (termasuk masa revisi 3 menit untuk pesanan izin telat)
-    if (order.kantin_menus?.jam_tutup) {
+    // Pengajuan 'menunggu_izin' boleh dibatalkan sebelum diproses Admin;
+    // pesanan 'pending' pasca jam tutup hanya boleh dibatalkan dalam masa revisi 5 menit
+    if (order.status === 'pending' && order.kantin_menus?.jam_tutup) {
       const jamTutup = order.kantin_menus.jam_tutup
       const jakartaTimeStr = getJakartaDateTime().timeStr
       
       if (jakartaTimeStr >= jamTutup.substring(0, 5)) {
-        const isWithinGraceRevision =
-          Boolean(order.is_late_order) &&
-          hasActiveLatePermit &&
-          Boolean(order.created_at) &&
-          (Date.now() - new Date(order.created_at).getTime()) <= 3 * 60 * 1000
+        const isWithinRevision = Boolean(order.is_late_order) && hasActiveLatePermit
 
-        if (!isWithinGraceRevision) {
+        if (!isWithinRevision) {
           showAlert({
             title: "Batas Waktu Lewat",
             message: `Waktu pembatalan untuk menu ini sudah ditutup (Batas: ${jamTutup.substring(0, 5)}).\nSilakan hubungi admin secara langsung jika ada perubahan mendesak.`,
@@ -696,7 +853,7 @@ export default function OrderForm({
     }
     
     const confirmDelete = await showConfirm({
-      title: "Batalkan Pesanan",
+      title: order.status === 'menunggu_izin' ? 'Batalkan Pengajuan Telat' : 'Batalkan Pesanan',
       message: `Hapus pesanan ${order.kantin_menus?.nama || order.kantin_addons?.nama}?\nSaldo akan dikembalikan secara otomatis.`,
       confirmText: "Ya, Batalkan",
       variant: "destructive"
@@ -962,22 +1119,18 @@ export default function OrderForm({
           </div>
         </div>
 
-        {/* Group & Addon Selectors — balanced 2-column Gold & White bar */}
+        {/* Banner Masa Revisi 5 Menit Pasca Disetujui Admin */}
         {hasActiveLatePermit && (
-          <div className={`bg-gradient-to-r rounded-xl px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-2 border-2 ${activeProfile?.late_grace_locked ? 'from-amber-50 via-yellow-50 to-white border-amber-300' : 'from-emerald-50 via-amber-50/70 to-white border-emerald-300'}`}>
+          <div className="bg-gradient-to-r from-amber-50 via-yellow-50 to-white border-2 border-amber-300 rounded-xl px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-2">
             <div>
-              <p className={`text-xs md:text-sm font-black ${activeProfile?.late_grace_locked ? 'text-amber-900' : 'text-emerald-900'}`}>
-                {activeProfile?.late_grace_locked
-                  ? '✏️ Masa Revisi / Ganti Pesanan Aktif!'
-                  : '🔓 Izin Pesan Telat dari Mas Yana Aktif!'}
+              <p className="text-xs md:text-sm font-black text-amber-900">
+                ✏️ Masa Revisi / Ganti Pesanan Aktif (5 Menit)!
               </p>
-              <p className={`text-[11px] mt-0.5 ${activeProfile?.late_grace_locked ? 'text-amber-800' : 'text-emerald-800'}`}>
-                {activeProfile?.late_grace_locked
-                  ? 'Salah pilih? Kamu boleh hapus pesanan telat (selama belum dicentang Admin) & pesan penggantinya sebelum timer habis.'
-                  : 'Setelah pesan, tersedia waktu revisi 3 menit jika ingin hapus & ganti menu. Tidak berlaku untuk toko yang Tutup Grup.'}
+              <p className="text-[11px] mt-0.5 text-amber-800">
+                Salah pilih menu? Kamu boleh hapus pesanan telat (selama belum dicentang Mas Yana) &amp; pesan penggantinya sebelum timer habis.
               </p>
             </div>
-            <div className={`bg-white px-3 py-1 rounded-full text-xs font-black tabular-nums shadow-2xs border ${activeProfile?.late_grace_locked ? 'border-amber-300 text-amber-800' : 'border-emerald-300 text-emerald-800'}`}>
+            <div className="bg-white px-3 py-1 rounded-full text-xs font-black tabular-nums shadow-2xs border border-amber-300 text-amber-800">
               ⏳ {formatCountdown(latePermitRemainingSec)}
             </div>
           </div>
@@ -993,13 +1146,13 @@ export default function OrderForm({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="none" className="text-slate-400 text-xs italic">-- Sembunyikan --</SelectItem>
-                {menuGroupsInfo.map(({ name, isClosed }) => (
+                {menuGroupsInfo.map(({ name, isClosed, isCutoffOnly }) => (
                   <SelectItem
                     key={name}
                     value={name}
                     className={`font-semibold text-xs ${isClosed ? 'text-slate-400 italic' : 'text-amber-950'}`}
                   >
-                    {isClosed ? `${name} (Tutup)` : name}
+                    {isClosed ? `${name} (Tutup)` : isCutoffOnly ? `${name} (Lewat Jam)` : name}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -1061,12 +1214,13 @@ export default function OrderForm({
                   {currentGroupMenus.map(menu => {
                     // @ts-ignore
                     const isHabis = menu.is_habis === true
-                    const closedReason = getMenuClosedReason(menu, jakartaClock.timeStr, { hasLatePermit: hasActiveLatePermit })
+                    const closedReason = getMenuClosedReason(menu, jakartaClock.timeStr, {
+                      hasLatePermit: canRequestCutoffItems,
+                    })
                     const isTutup = closedReason !== null
                     const isLocked = isHabis || isTutup
                     const isChecked = checkedItems.includes(menu.id)
-                    const isUnlockedByLatePermit =
-                      hasActiveLatePermit &&
+                    const isPastCutoff =
                       menu.is_active !== false &&
                       !!menu.jam_tutup &&
                       jakartaClock.timeStr >= menu.jam_tutup.substring(0, 5)
@@ -1085,7 +1239,9 @@ export default function OrderForm({
                             ? 'border-amber-400 bg-amber-50/70 ring-1 ring-amber-300/60 shadow-xs'
                             : isLocked
                               ? 'border-slate-200 bg-slate-50/70'
-                              : 'border-amber-100 bg-white hover:border-amber-300 hover:bg-amber-50/20'
+                              : isPastCutoff && !hasActiveLatePermit
+                                ? 'border-amber-200 bg-amber-50/20 hover:border-amber-400'
+                                : 'border-amber-100 bg-white hover:border-amber-300 hover:bg-amber-50/20'
                         }`}
                       >
                         <div 
@@ -1119,12 +1275,17 @@ export default function OrderForm({
                                   {closedReason === 'cutoff' && menu.jam_tutup ? `Tutup ${menu.jam_tutup.substring(0, 5)}` : 'Tutup'}
                                 </span>
                               )}
-                              {!isLocked && isUnlockedByLatePermit && (
+                              {!isLocked && isPastCutoff && hasActiveLatePermit && (
                                 <span className="text-[9px] bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded font-bold shrink-0">
-                                  🔓 Izin Telat
+                                  🔓 Revisi 5m
                                 </span>
                               )}
-                              {!isLocked && !isUnlockedByLatePermit && isClosingSoon && secUntilCutoff !== null && (
+                              {!isLocked && isPastCutoff && !hasActiveLatePermit && (
+                                <span className="text-[9px] bg-orange-100 text-orange-800 border border-orange-200 px-1.5 py-0.5 rounded font-bold shrink-0">
+                                  Lewat Jam{menu.jam_tutup ? ` ${menu.jam_tutup.substring(0, 5)}` : ''}
+                                </span>
+                              )}
+                              {!isLocked && !isPastCutoff && isClosingSoon && secUntilCutoff !== null && (
                                 <span className="text-[9px] bg-amber-100 text-amber-900 border border-amber-300 px-1.5 py-0.5 rounded font-bold tabular-nums shrink-0">
                                   ⏳ {formatCountdown(secUntilCutoff)}
                                 </span>
@@ -1311,10 +1472,16 @@ export default function OrderForm({
                                   <span>{order.kantin_menus?.nama || order.kantin_addons?.nama || 'Item'}</span>
                                   {order.status === 'selesai' && <span className="w-fit text-[9px] bg-green-100 text-green-700 px-1.5 py-0.5 rounded font-bold uppercase">Selesai</span>}
                                   {order.status === 'dibatalkan' && <span className="w-fit text-[9px] bg-red-100 text-red-700 px-1.5 py-0.5 rounded font-bold uppercase">Batal</span>}
-                                  {order.status === 'pending' && <span className="w-fit text-[9px] bg-slate-100 text-slate-500 px-1.5 py-0.5 rounded font-bold uppercase">Menunggu</span>}
+                                  {order.status === 'ditolak' && <span className="w-fit text-[9px] bg-red-100 text-red-700 px-1.5 py-0.5 rounded font-bold uppercase">Ditolak (Saldo Kembali)</span>}
+                                  {order.status === 'menunggu_izin' && <span className="w-fit text-[9px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded font-bold uppercase">⏳ Menunggu Izin</span>}
+                                  {order.status === 'pending' && order.is_recap_checked && <span className="w-fit text-[9px] bg-green-100 text-green-700 px-1.5 py-0.5 rounded font-bold uppercase">Sudah Dibeli</span>}
+                                  {order.status === 'pending' && !order.is_recap_checked && <span className="w-fit text-[9px] bg-slate-100 text-slate-500 px-1.5 py-0.5 rounded font-bold uppercase">Menunggu</span>}
                                 </div>
                                 {(order.deskripsi_pesanan || order.deskripsi_addon) && (
                                   <div className="text-[10px] text-slate-500 mt-0.5 italic">"{order.deskripsi_pesanan || order.deskripsi_addon}"</div>
+                                )}
+                                {order.late_reason && (
+                                  <div className="text-[10px] text-amber-700 mt-0.5 italic">Alasan: {order.late_reason}</div>
                                 )}
                                 {order.admin_note && (
                                   <div className="text-[10px] text-red-600 font-bold mt-1 bg-red-50 p-1 rounded italic border border-red-100">
@@ -1328,7 +1495,7 @@ export default function OrderForm({
                                 </div>
                               </TableCell>
                               <TableCell className="py-2 pr-1 text-right align-top">
-                                {order.status === 'pending' && !order.is_recap_checked && (
+                                {((order.status === 'pending' && !order.is_recap_checked) || order.status === 'menunggu_izin') && (
                                   <Button 
                                     variant="ghost" 
                                     size="icon" 
@@ -1539,9 +1706,17 @@ export default function OrderForm({
       <ClosedMenuDialog
         target={closedDialogTarget}
         onClose={() => setClosedDialogTarget(null)}
-        userName={activeProfile?.nama || ''}
-        userSaldo={activeProfile?.saldo || 0}
         lateFeatureEnabled={lateFeatureEnabled}
+      />
+
+      <LateRequestDialog
+        open={!!pendingLateSubmission}
+        items={pendingLateSubmission?.previewItems || []}
+        totalPrice={pendingLateSubmission?.totalPrice || 0}
+        userSaldo={pendingLateSubmission?.userSaldo ?? activeProfile?.saldo ?? 0}
+        isSubmitting={isSubmitting}
+        onCancel={() => setPendingLateSubmission(null)}
+        onSubmit={handleConfirmLateSubmission}
       />
     </div>
     </div>

@@ -98,18 +98,46 @@ export function getLatePermitRemainingSeconds(lateAccessUntil?: string | null, n
   return Math.max(0, Math.floor((expiresMs - nowMs) / 1000))
 }
 
-export function buildLateReasonWaUrl(opts: {
+export function buildLateOrderRequestWaUrl(opts: {
   userName: string
-  menuName: string
-  jamTutup?: string | null
+  items: { nama: string; note?: string; isLate?: boolean; jamTutup?: string | null }[]
   reason: string
+  total: number
 }): string {
-  const jamLabel = opts.jamTutup ? ` (tutup jam ${opts.jamTutup.substring(0, 5)} WIB)` : ''
+  const itemLines = opts.items
+    .map(i => {
+      const notePart = i.note ? ` (${i.note})` : ''
+      const latePart = i.isLate
+        ? ` [Telat${i.jamTutup ? `, tutup ${i.jamTutup.substring(0, 5)}` : ''}]`
+        : ''
+      return `- ${i.nama}${notePart}${latePart}`
+    })
+    .join('\n')
+
   const text =
-    `Halo Mas Yana, maaf saya *${opts.userName}* telat pesan *${opts.menuName}*${jamLabel}.\n` +
+    `Halo Mas Yana, saya *${opts.userName}* mengajukan izin pesanan telat:\n\n` +
+    `${itemLines}\n` +
+    `Total: Rp ${opts.total.toLocaleString('id-ID')}\n` +
     `Alasan: ${opts.reason}\n\n` +
-    `Kalau masih memungkinkan, boleh minta dibukakan izin pesan telat 15 menit ya Mas? Terima kasih 🙏`
+    `Sudah masuk di antrian atas Rekapan ya Mas (saldo sudah terpotong). Mohon bantuannya untuk klik Izinkan kalau masih memungkinkan 🙏✨`
   return `https://wa.me/${ADMIN_WA_NUMBER}?text=${encodeURIComponent(text)}`
+}
+
+export function showLateRejectionAlert(
+  showAlert: DialogHandlers['showAlert'],
+  itemNames: string[],
+  refundTotal: number
+): void {
+  const menuSummary = itemNames.length > 0 ? itemNames.join(', ') : 'Pesanan Telat'
+  showAlert({
+    title: 'Yah, Maaf Ya Kak... Pengajuan Telatnya Belum Bisa Dibeli 😿🐾',
+    message:
+      `Si meong udah coba lari ke warung, tapi pengajuan telat kamu (${menuSummary}) terpaksa ditolak Mas Yana kali ini karena waktunya sudah lewat/tutup...\n\n` +
+      `Jangan sedih ya Kak! Saldomu sebesar Rp ${refundTotal.toLocaleString('id-ID')} sudah dikembalikan utuh 100% ke akunmu kok. Yuk pilih menu lain yang masih buka nanti ya! 🍜💛`,
+    type: 'warning',
+    imageUrl: CLOSED_MENU_IMAGE,
+    imageAlt: 'Kucing imut mengabari pengajuan pesanan telat ditolak',
+  })
 }
 
 export const INSUFFICIENT_SALDO_TITLE = 'Saldonya belum cukup nih, Kak 🥺🐾'
@@ -390,7 +418,7 @@ export async function fetchProfileOrderSuggestions(
       kantin_addons(nama, harga, is_active, is_habis)
     `)
     .eq('profile_id', profileId)
-    .neq('status', 'dibatalkan')
+    .not('status', 'in', '("dibatalkan","ditolak","menunggu_izin")')
     .lt('tanggal', beforeDateStr)
     .order('tanggal', { ascending: false })
     .order('created_at', { ascending: true })
@@ -530,19 +558,27 @@ export async function fetchProfileOrderSuggestions(
 export async function submitOrderBatch(
   profileId: string,
   items: OrderItemPayload[],
-  bypassTimeCheck = false
+  bypassTimeCheck = false,
+  lateReason?: string
 ): Promise<{
   orderIds: string[]
   newSaldo: number | null
-  usedLatePermit: boolean
+  orderStatus: string
+  lateBatchId: string | null
+  usedRevision: boolean
   lateAccessUntil: string | null | undefined
   lateGraceLocked: boolean | undefined
 }> {
-  const { data: batchData, error: batchErr } = await supabase.rpc('process_order_batch', {
+  const rpcArgs: Record<string, unknown> = {
     p_profile_id: profileId,
     p_items: items,
     p_bypass_time_check: bypassTimeCheck,
-  })
+  }
+  if (lateReason && lateReason.trim()) {
+    rpcArgs.p_late_reason = lateReason.trim()
+  }
+
+  const { data: batchData, error: batchErr } = await supabase.rpc('process_order_batch', rpcArgs)
 
   if (!batchErr && batchData) {
     const orderIds: string[] = Array.isArray(batchData.order_ids)
@@ -551,12 +587,14 @@ export async function submitOrderBatch(
         ? [batchData.order_id]
         : []
     const newSaldo = typeof batchData.new_saldo === 'number' ? batchData.new_saldo : null
-    const usedLatePermit = Boolean(batchData.used_late_permit)
+    const orderStatus = typeof batchData.order_status === 'string' ? batchData.order_status : 'pending'
+    const lateBatchId = typeof batchData.late_batch_id === 'string' ? batchData.late_batch_id : null
+    const usedRevision = Boolean(batchData.used_revision)
     const lateAccessUntil =
       batchData.late_access_until !== undefined ? (batchData.late_access_until as string | null) : undefined
     const lateGraceLocked =
       typeof batchData.late_grace_locked === 'boolean' ? batchData.late_grace_locked : undefined
-    return { orderIds, newSaldo, usedLatePermit, lateAccessUntil, lateGraceLocked }
+    return { orderIds, newSaldo, orderStatus, lateBatchId, usedRevision, lateAccessUntil, lateGraceLocked }
   }
 
   const msg = batchErr?.message || ''
@@ -595,7 +633,9 @@ export async function submitOrderBatch(
   return {
     orderIds: createdOrderIds,
     newSaldo: latestSaldo,
-    usedLatePermit: false,
+    orderStatus: 'pending',
+    lateBatchId: null,
+    usedRevision: false,
     lateAccessUntil: undefined,
     lateGraceLocked: undefined,
   }
